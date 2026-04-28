@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Audio Engine Pro</title>
+    <style>
+        :root { --accent: #ff0050; --bg: #000; --text: #fff; }
+        * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; touch-action: none; }
+        body { font-family: sans-serif; background: var(--bg); color: var(--text); margin: 0; height: 100vh; display: flex; flex-direction: column; }
+        
+        /* Экран дорожки */
+        .viewport { position: relative; height: 200px; background: #0a0a0a; border-bottom: 2px solid #222; }
+        canvas { width: 100%; height: 100%; display: block; }
+        
+        /* Маркеры управления */
+        #cursor { position: absolute; top: 0; width: 2px; height: 100%; background: #fff; z-index: 10; pointer-events: none; box-shadow: 0 0 10px var(--accent); }
+        .selection { position: absolute; top: 0; bottom: 0; background: rgba(255, 0, 80, 0.1); border-left: 2px solid var(--accent); border-right: 2px solid var(--accent); pointer-events: none; }
+        .handle { position: absolute; top: 0; width: 40px; height: 100%; z-index: 15; display: flex; align-items: center; justify-content: center; pointer-events: auto; }
+        .handle::after { content: ''; width: 4px; height: 40px; background: var(--accent); border-radius: 2px; }
+
+        /* Панель кнопок */
+        .controls { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; padding: 10px; background: #111; }
+        button { background: #222; color: #fff; border: 1px solid #333; padding: 15px 2px; border-radius: 8px; font-size: 10px; font-weight: bold; }
+        button:active { background: var(--accent); }
+        .active-rec { animation: blink 1s infinite; background: #ff4b4b !important; }
+        @keyframes blink { 50% { opacity: 0.5; } }
+
+        /* Библиотека */
+        .library { flex: 1; background: #000; padding: 15px; overflow-y: auto; border-top: 1px solid #222; }
+        .clip-card { background: #111; border: 1px solid #333; padding: 12px; border-radius: 10px; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; }
+        .clip-card.selected { border-color: var(--accent); }
+        .btn-sm { padding: 8px; font-size: 9px; background: #333; }
+    </style>
+</head>
+<body>
+
+<header style="padding:10px; font-size:12px; display:flex; justify-content:space-between; border-bottom:1px solid #222;">
+    <span>ENGINE V4.0 // PROFESSIONAL</span>
+    <span id="timeDisplay" style="color:var(--accent)">00:00.00</span>
+</header>
+
+<div class="viewport" id="trackArea">
+    <canvas id="mainCanvas"></canvas>
+    <div id="cursor"></div>
+    <div class="selection" id="selRegion">
+        <div class="handle" id="hLeft" style="left:0; transform:translateX(-50%)"></div>
+        <div class="handle" id="hRight" style="right:0; transform:translateX(50%)"></div>
+    </div>
+</div>
+
+<div class="controls">
+    <button onclick="document.getElementById('audioInput').click()" style="color:cyan">📂 ФАЙЛ</button>
+    <button id="btnPlay">▶ ПУСК</button>
+    <button id="btnStop">⏹ СТОП</button>
+    <button id="btnRecord" style="color:var(--accent)">🎤 ЗАПИСЬ</button>
+    
+    <button id="btnToLib">📋 В СПИСОК</button>
+    <button id="btnPaste">📥 ВСТАВИТЬ</button>
+    <button id="btnCut">✂ ВЫРЕЗАТЬ</button>
+    <button id="btnDel">🗑 УДАЛИТЬ</button>
+    
+    <button id="btnSave" style="grid-column: span 2; background: #238636;">💾 СКАЧАТЬ (.WAV)</button>
+    <button onclick="location.reload()">🔄 СБРОС</button>
+</div>
+
+<div class="library" id="clipList"></div>
+<input type="file" id="audioInput" accept="audio/*" hidden>
+
+
+<script>
+/* === AUDIO ENGINE CORE === */
+
+let ctx, mainBuffer, clips = [], selectedClipIdx = -1;
+let tStart = 0, tEnd = 0, tCursor = 0, isDragging = null;
+let activeSource = null, recorder = null, recordedChunks = [];
+
+// DOM Элементы
+const canvas = document.getElementById('mainCanvas');
+const drawCtx = canvas.getContext('2d');
+const trackArea = document.getElementById('trackArea');
+const timeDisplay = document.getElementById('timeDisplay');
+
+// 1. ИНИЦИАЛИЗАЦИЯ (Активация аудио-контекста)
+function initAudio() {
+    if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (ctx.state === 'suspended') ctx.resume();
+    return ctx;
+}
+
+// 2. ЛОГИКА ТАЙМЛАЙНА (Курсор и Выделение)
+const getPointTime = (e) => {
+    const rect = trackArea.getBoundingClientRect();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const x = clientX - rect.left;
+    const duration = mainBuffer ? mainBuffer.duration : 1; // 1 по умолчанию, чтобы не делить на 0
+    return Math.max(0, Math.min(1, x / rect.width)) * duration;
+};
+
+const updateUI = () => {
+    if (!mainBuffer) return;
+    const w = trackArea.clientWidth;
+    // Обновляем положение элементов на экране
+    document.getElementById('selRegion').style.left = (tStart / mainBuffer.duration) * w + "px";
+    document.getElementById('selRegion').style.right = (1 - tEnd / mainBuffer.duration) * w + "px";
+    document.getElementById('cursor').style.left = (tCursor / mainBuffer.duration) * w + "px";
+    timeDisplay.innerText = tCursor.toFixed(2) + "s";
+};
+
+// Обработка кликов и перетаскиваний
+trackArea.addEventListener('mousedown', startInteract);
+trackArea.addEventListener('touchstart', startInteract, { passive: false });
+
+function startInteract(e) {
+    initAudio();
+    const id = e.target.id;
+    if (id === 'hLeft') isDragging = 'L';
+    else if (id === 'hRight') isDragging = 'R';
+    else { 
+        isDragging = 'C'; 
+        tCursor = getPointTime(e); 
+    }
+    updateUI();
+}
+
+window.addEventListener('mousemove', handleMove);
+window.addEventListener('touchmove', handleMove, { passive: false });
+
+function handleMove(e) {
+    if (!isDragging || !mainBuffer) return;
+    let t = getPointTime(e);
+    if (isDragging === 'L') tStart = Math.min(t, tEnd - 0.05);
+    else if (isDragging === 'R') tEnd = Math.max(t, tStart + 0.05);
+    else if (isDragging === 'C') tCursor = t;
+    updateUI();
+}
+
+window.addEventListener('mouseup', () => isDragging = null);
+window.addEventListener('touchend', () => isDragging = null);
+
+// 3. ФУНКЦИИ РЕДАКТИРОВАНИЯ БУФЕРОВ
+const sliceBuffer = (buf, start, end) => {
+    const rate = buf.sampleRate;
+    let startFrame = Math.floor(start * rate);
+    let endFrame = Math.floor(end * rate);
+    let frameCount = Math.max(1, endFrame - startFrame);
+    
+    let newBuf = ctx.createBuffer(buf.numberOfChannels, frameCount, rate);
+    for (let i = 0; i < buf.numberOfChannels; i++) {
+        newBuf.copyToChannel(buf.getChannelData(i).subarray(startFrame, endFrame), i);
+    }
+    return newBuf;
+};
+
+const joinBuffers = (b1, b2) => {
+    let res = ctx.createBuffer(b1.numberOfChannels, b1.length + b2.length, b1.sampleRate);
+    for (let i = 0; i < b1.numberOfChannels; i++) {
+        res.getChannelData(i).set(b1.getChannelData(i));
+        res.getChannelData(i).set(b2.getChannelData(i), b1.length);
+    }
+    return res;
+};
+
+// 4. КНОПКИ УПРАВЛЕНИЯ
+document.getElementById('audioInput').onchange = async (e) => {
+    initAudio();
+    const file = e.target.files[0];
+    if (!file) return;
+    const arrayBuf = await file.arrayBuffer();
+    mainBuffer = await ctx.decodeAudioData(arrayBuf);
+    tStart = 0; tEnd = mainBuffer.duration; tCursor = 0;
+    renderWave(); updateUI();
+};
+
+document.getElementById('btnPlay').onclick = () => {
+    if (!mainBuffer) return;
+    initAudio();
+    if (activeSource) activeSource.stop();
+    activeSource = ctx.createBufferSource();
+    activeSource.buffer = mainBuffer;
+    activeSource.connect(ctx.destination);
+    // ВОСПРОИЗВЕДЕНИЕ С МЕСТА КУРСОРA
+    activeSource.start(0, tCursor);
+};
+
+document.getElementById('btnStop').onclick = () => {
+    if (activeSource) activeSource.stop();
+};
+
+document.getElementById('btnPaste').onclick = () => {
+    if (selectedClipIdx === -1 || !mainBuffer) return;
+    let clip = clips[selectedClipIdx].buffer;
+    let head = sliceBuffer(mainBuffer, 0, tCursor);
+    let tail = sliceBuffer(mainBuffer, tCursor, mainBuffer.duration);
+    mainBuffer = joinBuffers(joinBuffers(head, clip), tail);
+    tEnd = mainBuffer.duration;
+    renderWave(); updateUI();
+};
+
+document.getElementById('btnDel').onclick = () => {
+    if (!mainBuffer) return;
+    let head = sliceBuffer(mainBuffer, 0, tStart);
+    let tail = sliceBuffer(mainBuffer, tEnd, mainBuffer.duration);
+    mainBuffer = joinBuffers(head, tail);
+    tStart = 0; tEnd = mainBuffer.duration;
+    renderWave(); updateUI();
+};
+
+document.getElementById('btnToLib').onclick = () => {
+    if (!mainBuffer) return;
+    clips.push({ 
+        name: 'Клип ' + (clips.length + 1), 
+        buffer: sliceBuffer(mainBuffer, tStart, tEnd) 
+    });
+    renderLibrary();
+};
+
+// 5. ЗАПИСЬ (MediaRecorder API)
+document.getElementById('btnRecord').onclick = async () => {
+    const audio = initAudio();
+    const btn = document.getElementById('btnRecord');
+    
+    if (recorder && recorder.state === "recording") {
+        recorder.stop();
+        btn.classList.remove('active-rec');
+        return;
+    }
+
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        recorder = new MediaRecorder(stream);
+        recordedChunks = [];
+
+        recorder.ondataavailable = (e) => { if (e.data.size > 0) recordedChunks.push(e.data); };
+        recorder.onstop = async () => {
+            const blob = new Blob(recordedChunks);
+            const arrayBuf = await blob.arrayBuffer();
+            const decoded = await audio.decodeAudioData(arrayBuf);
+            clips.push({ name: 'Запись ' + clips.length, buffer: decoded });
+            renderLibrary();
+        };
+
+        recorder.start();
+        btn.classList.add('active-rec');
+    } catch (err) {
+        alert("Ошибка доступа к микрофону: " + err);
+    }
+};
+
+// 6. ВИЗУАЛИЗАЦИЯ И ИНТЕРФЕЙС СПИСКА
+function renderWave() {
+    canvas.width = canvas.offsetWidth;
+    canvas.height = canvas.offsetHeight;
+    let data = mainBuffer.getChannelData(0);
+    let step = Math.ceil(data.length / canvas.width);
+    let amp = canvas.height / 2;
+
+    drawCtx.fillStyle = "#000";
+    drawCtx.fillRect(0, 0, canvas.width, canvas.height);
+    drawCtx.strokeStyle = "#00f2fe";
+    drawCtx.beginPath();
+
+    for (let i = 0; i < canvas.width; i++) {
+        let min = 1, max = -1;
+        for (let j = 0; j < step; j++) {
+            let v = data[i * step + j];
+            if (v < min) min = v;
+            if (v > max) max = v;
+        }
+        drawCtx.moveTo(i, amp + min * amp);
+        drawCtx.lineTo(i, amp + max * amp);
+    }
+    drawCtx.stroke();
+}
+
+function renderLibrary() {
+    const container = document.getElementById('clipList');
+    container.innerHTML = '';
+    clips.forEach((c, i) => {
+        let div = document.createElement('div');
+        div.className = `clip-card ${selectedClipIdx === i ? 'selected' : ''}`;
+        div.onclick = () => { selectedClipIdx = i; renderLibrary(); };
+        div.innerHTML = `
+            <div><b>${c.name}</b><br><small>${c.buffer.duration.toFixed(2)}s</small></div>
+            <div class="clip-btns">
+                <button class="btn-sm" onclick="playClip(${i}); event.stopPropagation()">▶</button>
+                <button class="btn-sm" onclick="dupClip(${i}); event.stopPropagation()">DPLO</button>
+                <button class="btn-sm" onclick="clips.splice(${i},1); renderLibrary(); event.stopPropagation()">✕</button>
+            </div>`;
+        container.appendChild(div);
+    });
+}
+
+window.playClip = (i) => {
+    initAudio();
+    let s = ctx.createBufferSource();
+    s.buffer = clips[i].buffer;
+    s.connect(ctx.destination);
+    s.start();
+};
+
+window.dupClip = (i) => {
+    const b = clips[i].buffer;
+    clips.push({ 
+        name: clips[i].name + ' (копия)', 
+        buffer: sliceBuffer(b, 0, b.duration) 
+    });
+    renderLibrary();
+};
+// 1. Модифицируем функцию отрисовки списка (renderLibrary)
+// Добавляем события начала перетаскивания
+function renderLibrary() {
+    const container = document.getElementById('clipList');
+    container.innerHTML = '';
+    clips.forEach((c, i) => {
+        let div = document.createElement('div');
+        div.className = `clip-card ${selectedClipIdx === i ? 'selected' : ''}`;
+        
+        // ВКЛЮЧАЕМ DRAG-AND-DROP
+        div.draggable = true;
+        div.addEventListener('dragstart', (e) => {
+            selectedClipIdx = i; // Выбираем клип при начале тяги
+            e.dataTransfer.setData('text/plain', i); 
+            div.style.opacity = '0.5';
+        });
+        div.addEventListener('dragend', () => div.style.opacity = '1');
+        
+        div.onclick = () => { selectedClipIdx = i; renderLibrary(); };
+        div.innerHTML = `
+            <div><b>${c.name}</b><br><small>${c.buffer.duration.toFixed(2)}s</small></div>
+            <div class="clip-btns">
+                <button class="btn-sm" onclick="playClip(${i}); event.stopPropagation()">▶</button>
+                <button class="btn-sm" onclick="clips.splice(${i},1); renderLibrary(); event.stopPropagation()">✕</button>
+            </div>`;
+        container.appendChild(div);
+    });
+}
+
+// 2. Настраиваем дорожку на прием «дропа»
+const trackZone = document.getElementById('trackArea');
+
+// Когда тащим над дорожкой
+trackZone.addEventListener('dragover', (e) => {
+    e.preventDefault(); // Обязательно для разрешения drop
+    trackZone.style.background = '#1a1a1a'; // Подсветка при наведении
+});
+
+// Когда уводим из зоны дорожки
+trackZone.addEventListener('dragleave', () => {
+    trackZone.style.background = '#0a0a0a';
+});
+
+// КОГДА БРОСАЕМ КЛИП НА ДОРОЖКУ
+trackZone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    trackZone.style.background = '#0a0a0a';
+    
+    if (!mainBuffer) {
+        alert("Сначала загрузите основной файл!");
+        return;
+    }
+
+    // Вычисляем время в точке сброса
+    const dropTime = getPointTime(e);
+    tCursor = dropTime; // Ставим курсор в место сброса
+    
+    // Выполняем вставку
+    let clipToInsert = clips[selectedClipIdx].buffer;
+    let head = sliceBuffer(mainBuffer, 0, dropTime);
+    let tail = sliceBuffer(mainBuffer, dropTime, mainBuffer.duration);
+    
+    mainBuffer = joinBuffers(joinBuffers(head, clipToInsert), tail);
+    
+    // Обновляем визуализацию
+    tEnd = mainBuffer.duration;
+    renderWave();
+    updateUI();
+    console.log(`Клик вставлен в позицию: ${dropTime.toFixed(2)}s`);
+});
+
+  </script>
